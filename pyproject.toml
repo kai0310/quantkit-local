@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantkit-local"
+version = "0.1.0"
+description = "Price gs-quant instruments locally with QuantLib. No Goldman Sachs account required. Unofficial."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+keywords = ["gs-quant", "quantlib", "derivatives", "pricing", "backtesting", "options", "swaps"]
+dependencies = [
+    # The provider interface is not a stable API, so support is widened one tested minor at a time.
+    "gs-quant>=2.5.1,<2.6",
+    "QuantLib>=1.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "scipy"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantkit_local"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ANN"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
