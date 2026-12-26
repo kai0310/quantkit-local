@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "scipy"]
+dev = ["build", "hypothesis", "mypy", "pytest", "pytest-cov", "ruff", "scipy"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/quantkit_local"]
@@ -33,3 +33,19 @@ select = ["E", "F", "I", "B", "UP", "ANN"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["quantkit_local"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+
+[tool.mypy]
+files = ["src"]
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["QuantLib.*", "gs_quant.*"]
+ignore_missing_imports = true

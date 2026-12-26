@@ -50,7 +50,15 @@ with qk.local_pricing(market, date=dt.date(2026, 12, 22)):
     ...
 ```
 
-For backtests with gs-quant's `GenericEngine`, pass one snapshot per date as a `qk.MarketHistory`. It never uses a later snapshot than the pricing date. See [`examples/backtest.py`](examples/backtest.py).
+For backtests with gs-quant's `GenericEngine`, pass one snapshot per date as a `qk.MarketHistory`. See [`examples/backtest.py`](examples/backtest.py). A date without a snapshot, such as a holiday, uses the latest earlier one, up to `max_age_days` (5) old. Later snapshots are never used.
+
+**Which day's data is used?** `local_pricing(market, date=d)` prices on `d` with the data of `d`. If you leave out the date, or open a `PricingContext` of your own, gs-quant decides: past dates use the data of that date, and **today uses the previous business day's close**, until midnight in London. An explicit `PricingContext(date, market=CloseMarket(...))` is respected.
+
+A snapshot cannot be changed after it is created. Use `market.with_equity(...)`, `with_fx(...)` or `with_curve(...)` to get a changed copy.
+
+### Threads and asyncio
+
+`local_pricing` blocks on different threads or in different asyncio tasks do not affect each other. A new thread starts outside the block, so open one there too. `activate` is for scripts and notebooks that use one thread: gs-quant raises an error on a new thread, which has no session. QuantLib calculations run one at a time, so threads do not make pricing faster.
 
 ## What is supported
 
@@ -62,7 +70,7 @@ For backtests with gs-quant's `GenericEngine`, pass one snapshot per date as a `
 
 All of them support `Price`, `DollarPrice`, `resolve()`, `Portfolio` and `HistoricalPricingContext`.
 
-**Anything else raises an error**, including instrument fields the engine would have to ignore, such as `premium` or `fee`. gs-quant itself returns an `ErrorValue`, which is easy to miss.
+**Anything else raises an error**, including instrument fields the engine would have to ignore, such as `premium` or `fee`. gs-quant itself returns an `ErrorValue`, which is easy to miss. Inside a `with PricingContext()` block the error is raised at the end of the block. The one exception is `PricingContext(is_async=True)`, where the result is an `ErrorValue` and the error is logged.
 
 ### Units
 
@@ -72,29 +80,33 @@ Risk follows the definitions in the gs-quant docstrings, which may not be the on
 |---|---|
 | `EqDelta`, `EqGamma` | Change for a **1%** move in spot, not a move of 1 |
 | `EqVega` | Change for **1bp** of vol, not one vol point |
-| `EqTheta` | Change over one calendar day |
+| `EqTheta` | Change over one calendar day, with the market unchanged |
 | `FXDelta`, `FXGamma` | Per unit of spot |
-| `FXVega` | Change for one vol point |
+| `FXVega` | Change for one vol point, at the current rate of change |
 | `IRDeltaParallel` | Change for a 1bp parallel shift of the zero curve |
 | `IRFwdRate` | Par rate, in percent |
 
 `Price` is in the instrument's own currency. `DollarPrice` and risk are in USD, unless you ask for another currency, as in `EqDelta(currency="local")`.
 
+[`docs/models.md`](docs/models.md) has the exact definitions, and where they differ from gs-quant.
+
 ### Simplifications
 
 - `number_of_options`, `multiplier` and `notional_amount` default to 1.
 - Relative option expiries skip weekends but not holidays.
-- Past fixings of a swap that has already started are implied by the short end of the curve on each past date.
-- There are no vol surfaces, discrete dividends, or separate discount curves yet.
+- Past overnight rates of a swap that has already started come from `MarketData(fixings={"USD": qk.Fixings({date: rate})})`. Without them they are implied by the curve on each past date.
+- There are no vol surfaces, discrete dividends, or separate discount curves yet. See the [roadmap](docs/roadmap.md).
 
 ## How it is tested
 
-Prices and risk are checked against calculations that do not use the engine: closed-form Black-Scholes, swap cash flows discounted by hand, and a textbook value for American options. A `GenericEngine` backtest is checked against buying and selling the same trade by hand. Tests run with network access blocked.
+Prices and risk are checked against calculations that do not use the engine: closed-form Black-Scholes, swap cash flows discounted by hand, and a binomial tree for American options. Put-call parity, no-arbitrage bounds and similar properties are checked on generated inputs. A `GenericEngine` backtest is checked against buying and selling the same trade by hand. Tests run with network access blocked.
 
 ```
 pip install -e ".[dev]"
-pytest
+pytest --cov
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from typing import NamedTuple
@@ -10,9 +11,9 @@ from typing import NamedTuple
 from gs_quant.instrument import EqOption, FXOption, Instrument, IRSwap
 from gs_quant.risk import RiskMeasure
 
-from .errors import UnsupportedError
+from .errors import LocalPricingError, UnsupportedError
 from .market import MarketData
-from .pricers import IRSwapPricer, Market, Pricer, fx_pair, text
+from .pricers import IRSwapPricer, Pricer, View, fx_pair, text
 
 _BP = 1e-4
 
@@ -20,33 +21,35 @@ _BP = 1e-4
 class Bumped:
     """A market in which one date's snapshot is replaced and all other dates are untouched."""
 
-    def __init__(self, market: Market, date: dt.date, change: Callable[[MarketData], MarketData]) -> None:
+    def __init__(self, market: View, date: dt.date, change: Callable[[MarketData], MarketData]) -> None:
         self._market, self._date, self._change = market, date, change
 
     def at(self, date: dt.date) -> MarketData:
         snapshot = self._market.at(date)
         return self._change(snapshot) if date == self._date else snapshot
 
+    def fixing(self, currency: str, date: dt.date) -> float | None:
+        return self._market.fixing(currency, date)
+
 
 class Calculation(NamedTuple):
     pricer: Pricer
     instrument: Instrument  # resolved
     date: dt.date
-    market: Market
+    market: View
     currency: str | None  # None is the instrument's own currency
 
     def value(self, change: Callable[[MarketData], MarketData] | None = None) -> float:
         market = self.market if change is None else Bumped(self.market, self.date, change)
-        money = self.pricer.price(self.instrument, self.date, market)
+        amount = self.pricer.price(self.instrument, self.date, market)
         if self.currency is None:
-            return money.amount
-        return money.amount * market.at(self.date).fx_rate(money.currency, self.currency)
+            return amount
+        snapshot = market.at(self.date)
+        return amount * snapshot.fx_rate(self.pricer.currency(self.instrument, snapshot), self.currency)
 
     @property
     def result_currency(self) -> str:
-        if self.currency is not None:
-            return self.currency
-        return self.pricer.price(self.instrument, self.date, self.market).currency
+        return self.currency or self.pricer.currency(self.instrument, self.market.at(self.date))
 
 
 def _equity(calc: Calculation, spot: float = 1.0, vol: float = 0.0) -> Callable[[MarketData], MarketData]:
@@ -64,7 +67,8 @@ def _fx(calc: Calculation, spot: float = 0.0, vol: float = 0.0) -> Callable[[Mar
 
     def change(market: MarketData) -> MarketData:
         quote = market.fx_quote(pair)
-        return market.with_fx(pair, replace(quote, spot=quote.spot + spot, vol=quote.vol + vol))
+        bumped = None if quote.vol is None else quote.vol + vol
+        return market.with_fx(pair, replace(quote, spot=quote.spot + spot, vol=bumped))
 
     return change
 
@@ -78,17 +82,24 @@ def _eq_gamma(c: Calculation) -> float:
 
 
 def _eq_vega(c: Calculation) -> float:
-    bumps = 10  # one basis point is too small for the finite-difference engine used for American options
-    return (c.value(_equity(c, vol=bumps * _BP)) - c.value(_equity(c, vol=-bumps * _BP))) / (2 * bumps)
+    vol = c.market.at(c.date).equity(str(c.instrument.underlier)).vol
+    # A tiny bump is best for the closed formula but too small for the grid used for American options.
+    h = min(10 * _BP, vol / 2) if text(c.instrument.option_style) == "American" else 1e-3 * vol
+    return (c.value(_equity(c, vol=h)) - c.value(_equity(c, vol=-h))) / (2 * h) * _BP
 
 
 def _eq_theta(c: Calculation) -> float:
-    today = c.market.at(c.date)
-    return c._replace(date=c.date + dt.timedelta(days=1), market=today).value() - c.value()
+    if c.date >= c.instrument.expiration_date:
+        return 0.0  # the payoff is paid, not lost
+    # c.market does not go past today, so tomorrow is priced with today's market
+    return c._replace(date=c.date + dt.timedelta(days=1)).value() - c.value()
 
 
 def _fx_bump(c: Calculation) -> float:
-    return 1e-3 * c.market.at(c.date).fx_quote(fx_pair(c.instrument)).spot
+    """Small compared with the likely move before expiry, or gamma is smeared out just before expiry."""
+    quote = c.market.at(c.date).fx_quote(fx_pair(c.instrument))
+    years = max(1, (c.instrument.expiration_date - c.date).days) / 365
+    return quote.spot * min(1e-3, 0.01 * (quote.vol or 1) * math.sqrt(years))
 
 
 def _fx_delta(c: Calculation) -> float:
@@ -102,7 +113,8 @@ def _fx_gamma(c: Calculation) -> float:
 
 
 def _fx_vega(c: Calculation) -> float:
-    return (c.value(_fx(c, vol=1e-3)) - c.value(_fx(c, vol=-1e-3))) / 0.2
+    h = 1e-3 * (c.market.at(c.date).fx_quote(fx_pair(c.instrument)).vol or 1)
+    return (c.value(_fx(c, vol=h)) - c.value(_fx(c, vol=-h))) / (2 * h) * 0.01
 
 
 def _ir_delta_parallel(c: Calculation) -> float:
@@ -148,7 +160,7 @@ MEASURES = {
 
 
 def calculate(
-    risk_measure: RiskMeasure, pricer: Pricer, instrument: Instrument, date: dt.date, market: Market
+    risk_measure: RiskMeasure, pricer: Pricer, instrument: Instrument, date: dt.date, market: View
 ) -> tuple[float, str | None]:
     """Value of a measure for a resolved instrument, with its currency if it has one."""
     parameters = dict(risk_measure.parameters.as_dict()) if getattr(risk_measure, "parameters", None) else {}
@@ -174,4 +186,8 @@ def calculate(
 
     calculation = Calculation(pricer, instrument, date, market, currency)
     result = measure.function(calculation)
+    if not math.isfinite(result):
+        raise LocalPricingError(
+            f"{name} of {type(instrument).__name__} is {result}: the inputs are too extreme"
+        )
     return result, calculation.result_currency if measure.has_currency else None
