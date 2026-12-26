@@ -35,7 +35,7 @@ python examples/quickstart.py
 
 ## Use your own market data
 
-Rates, vols and yields are decimals. Curves hold continuously compounded zero rates by maturity in years.
+Rates, vols and yields are decimals. `Curve` holds continuously compounded zero rates by maturity in years.
 
 ```python
 import datetime as dt
@@ -49,6 +49,14 @@ market = qk.MarketData(
 with qk.local_pricing(market, date=dt.date(2026, 12, 22)):
     ...
 ```
+
+If you have par swap rates instead of zero rates, use `ParCurve`. It works for USD, EUR, GBP and JPY:
+
+```python
+qk.MarketData(curves={"USD": qk.ParCurve({"6m": 0.040, "1y": 0.039, "5y": 0.037, "10y": 0.039})})
+```
+
+A new swap of each tenor is then worth zero at its rate, and `IRDeltaParallel` moves these rates, as the gs-quant docstring describes. See [`examples/par_curve.py`](examples/par_curve.py).
 
 For backtests with gs-quant's `GenericEngine`, pass one snapshot per date as a `qk.MarketHistory`. See [`examples/backtest.py`](examples/backtest.py). A date without a snapshot, such as a holiday, uses the latest earlier one, up to `max_age_days` (5) old. Later snapshots are never used.
 
@@ -83,7 +91,7 @@ Risk follows the definitions in the gs-quant docstrings, which may not be the on
 | `EqTheta` | Change over one calendar day, with the market unchanged |
 | `FXDelta`, `FXGamma` | Per unit of spot |
 | `FXVega` | Change for one vol point, at the current rate of change |
-| `IRDeltaParallel` | Change for a 1bp parallel shift of the zero curve |
+| `IRDeltaParallel` | Change for a 1bp move in every rate you supplied: par swap rates with `ParCurve`, zero rates with `Curve` |
 | `IRFwdRate` | Par rate, in percent |
 
 `Price` is in the instrument's own currency. `DollarPrice` and risk are in USD, unless you ask for another currency, as in `EqDelta(currency="local")`.

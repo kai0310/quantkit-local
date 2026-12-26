@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
+from functools import lru_cache
 from typing import Any, NamedTuple, Protocol
 
 import QuantLib as ql
@@ -25,7 +26,7 @@ from gs_quant.common import PayReceive
 from gs_quant.instrument import EqOption, FXOption, Instrument, IRSwap
 
 from .errors import LocalPricingError, MarketDataError, UnsupportedError
-from .market import Curve, MarketData, to_date
+from .market import Curve, MarketData, ParCurve, to_date
 
 QL_LOCK = threading.RLock()
 
@@ -245,7 +246,11 @@ class EqOptionPricer(Pricer):
             instrument.strike_price,
             quote.spot,
             lambda: _forward(
-                quote.spot, snapshot.curve(quote.currency), Curve.flat(quote.dividend_yield), date, expiry
+                quote.spot,
+                zero_curve(snapshot, quote.currency, date),
+                Curve.flat(quote.dividend_yield),
+                date,
+                expiry,
             ),
         )
         count, multiplier = instrument.number_of_options, instrument.multiplier
@@ -268,7 +273,7 @@ class EqOptionPricer(Pricer):
             date,
             quote.spot,
             quote.vol,
-            snapshot.curve(quote.currency),
+            zero_curve(snapshot, quote.currency, date),
             Curve.flat(quote.dividend_yield),
         )
         size = _direction(instrument) * instrument.number_of_options * instrument.multiplier
@@ -304,7 +309,13 @@ class FXOptionPricer(Pricer):
         strike = _strike(
             instrument.strike_price,
             spot,
-            lambda: _forward(spot, snapshot.curve(quote_currency), snapshot.curve(base), date, expiry),
+            lambda: _forward(
+                spot,
+                zero_curve(snapshot, quote_currency, date),
+                zero_curve(snapshot, base, date),
+                date,
+                expiry,
+            ),
         )
         amount = instrument.notional_amount
         return {
@@ -329,8 +340,8 @@ class FXOptionPricer(Pricer):
             date,
             quote.spot,
             quote.vol,
-            snapshot.curve(quote_currency),
-            snapshot.curve(base),
+            zero_curve(snapshot, quote_currency, date),
+            zero_curve(snapshot, base, date),
         )
         amount = instrument.notional_amount
         if text(instrument.notional_currency) == quote_currency:
@@ -354,19 +365,51 @@ class SwapConvention(NamedTuple):
     payment_lag: int
     day_count: ql.DayCounter
 
-    def private_index(self, curve: ql.YieldTermStructureHandle) -> ql.OvernightIndex:
+    def private_index(
+        self, curve: ql.YieldTermStructureHandle, prefix: str = "quantkit-local"
+    ) -> ql.OvernightIndex:
         """The standard index under a private name.
 
         QuantLib stores fixings by index name for the whole process. This keeps ours away from the user's.
         """
         index = self.standard_index()
         return ql.OvernightIndex(
-            f"quantkit-local {index.familyName()}",
+            f"{prefix} {index.familyName()}",
             index.fixingDays(),
             index.currency(),
             index.fixingCalendar(),
             index.dayCounter(),
             curve,
+        )
+
+    def spot_date(self, date: dt.date) -> dt.date:
+        """The start of a new swap traded on ``date``."""
+        calendar = self.standard_index().fixingCalendar()
+        return to_py(calendar.advance(calendar.adjust(to_ql(date)), self.settlement_days, ql.Days))
+
+    def swap(
+        self,
+        index: ql.OvernightIndex,
+        curve: ql.YieldTermStructureHandle,
+        effective: dt.date,
+        termination: dt.date,
+        rate: float = 0.0,
+        notional: float = 1.0,
+        side: int = ql.Swap.Payer,
+        telescopic: bool = False,
+    ) -> ql.OvernightIndexedSwap:
+        return ql.MakeOIS(
+            ql.Period(),
+            index,
+            rate,
+            effectiveDate=to_ql(effective),
+            terminationDate=to_ql(termination),
+            nominal=notional,
+            swapType=side,
+            paymentLag=self.payment_lag,
+            fixedLegDayCount=self.day_count,
+            discountingTermStructure=curve,
+            telescopicValueDates=telescopic,
         )
 
 
@@ -378,6 +421,66 @@ SWAP_CONVENTIONS = {
     "GBP": SwapConvention(ql.Sonia, 0, 0, ql.Actual365Fixed()),
     "JPY": SwapConvention(_TONA, 2, 2, ql.Actual365Fixed()),
 }
+
+
+def zero_curve(snapshot: MarketData, currency: str, date: dt.date) -> Curve:
+    """The zero curve of ``currency``, built for ``date`` if the market data has par rates."""
+    curve = snapshot.curve(currency)
+    return _bootstrap(curve.quotes, currency, date) if isinstance(curve, ParCurve) else curve
+
+
+def _overnight_growth(snapshot: MarketData, currency: str, date: dt.date, days: int) -> float:
+    """Growth of 1 over the first few days of the curve."""
+    curve = snapshot.curve(currency)
+    if isinstance(curve, ParCurve):
+        # Zero rates are flat before the first maturity, so only the shortest quote matters here. A swap that
+        # started long ago needs this for every business day since.
+        curve = _bootstrap(curve.quotes[:1], currency, date)
+    return math.exp(curve.zero_rate(days) * days / 365)
+
+
+@lru_cache(maxsize=4096)
+def _bootstrap(quotes: tuple[tuple[str, float], ...], currency: str, date: dt.date) -> Curve:
+    """Zero rates at which a new swap of each tenor, as ``IRSwapPricer`` prices it, has the quoted par rate.
+
+    There is one zero rate for each quote, on the last payment date of its swap. QuantLib's OISRateHelper is
+    not used: around weekends and month ends its dates differ from those of the priced swap, which moved the
+    par rate by up to 1bp.
+    """
+    convention = SWAP_CONVENTIONS.get(currency)
+    if convention is None:
+        raise UnsupportedError(
+            f"a ParCurve for {currency} is not supported: use {', '.join(SWAP_CONVENTIONS)}, or a Curve"
+        )
+    settings = ql.Settings.instance()
+    evaluation_date = settings.evaluationDate
+    settings.evaluationDate = to_ql(date)
+    try:
+        handle = ql.RelinkableYieldTermStructureHandle()
+        # Another name than the index of priced swaps, whose past fixings must not leak into the curve
+        index = convention.private_index(handle, "quantkit-local curve")
+        effective = convention.spot_date(date)
+        zeros: dict[float, float] = {}
+        last_day = 0
+        for tenor, quote in quotes:
+            termination = _add_tenor(effective, tenor, index.fixingCalendar(), adjust=False)
+            swap = convention.swap(index, handle, effective, termination, telescopic=True)
+            day = max(flow.date() for flow in swap.overnightLeg()) - to_ql(date)
+            if day <= last_day:
+                raise MarketDataError(f"the {currency} rate for {tenor} ends on the same day as another one")
+            last_day = day
+
+            def error(zero: float) -> float:
+                curve = Curve({**zeros, day / 365: zero})  # noqa: B023
+                handle.linkTo(curve_handle(curve, date).currentLink())
+                return swap.fairRate() - quote  # noqa: B023
+
+            zeros[day / 365] = ql.Brent().solve(error, 1e-14, quote, 1e-3)
+        return Curve(zeros)
+    except RuntimeError as failure:
+        raise LocalPricingError(f"no {currency} curve on {date} fits the par rates: {failure}") from failure
+    finally:
+        settings.evaluationDate = evaluation_date
 
 
 class IRSwapPricer(Pricer):
@@ -399,8 +502,7 @@ class IRSwapPricer(Pricer):
         convention = _swap_convention(instrument)
         calendar = convention.standard_index().fixingCalendar()
         if instrument.effective_date is None:
-            today = calendar.adjust(to_ql(date))
-            effective = to_py(calendar.advance(today, convention.settlement_days, ql.Days))
+            effective = convention.spot_date(date)
         else:
             effective = _to_date(instrument.effective_date, date, calendar)
         # Left unadjusted: QuantLib moves each coupon date itself. Moving the end date first would add a
@@ -438,22 +540,18 @@ class IRSwapPricer(Pricer):
         convention = _swap_convention(instrument)
         currency = text(instrument.notional_currency)
         ql.Settings.instance().evaluationDate = to_ql(date)
-        discount = curve_handle(market.at(date).curve(currency), date)
+        discount = curve_handle(zero_curve(market.at(date), currency, date), date)
         index = convention.private_index(discount)
         self._set_fixings(index, instrument, date, market, currency)
-        swap = ql.MakeOIS(
-            ql.Period(),
+        return convention.swap(
             index,
+            discount,
+            instrument.effective_date,
+            instrument.termination_date,
             instrument.fixed_rate,
-            effectiveDate=to_ql(instrument.effective_date),
-            terminationDate=to_ql(instrument.termination_date),
-            nominal=notional,
-            swapType=_swap_type(instrument),
-            paymentLag=convention.payment_lag,
-            fixedLegDayCount=convention.day_count,
-            discountingTermStructure=discount,
+            notional,
+            _swap_type(instrument),
         )
-        return swap
 
     @staticmethod
     def _set_fixings(
@@ -470,7 +568,7 @@ class IRSwapPricer(Pricer):
             fixing = market.fixing(currency, past)
             if fixing is None:
                 days = following - day
-                growth = math.exp(market.at(past).curve(currency).zero_rate(days) * days / 365)
+                growth = _overnight_growth(market.at(past), currency, past, days)
                 fixing = (growth - 1) / index.dayCounter().yearFraction(day, following)
             index.addFixing(day, fixing, True)
             day = following

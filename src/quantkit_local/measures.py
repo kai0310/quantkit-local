@@ -13,7 +13,7 @@ from gs_quant.risk import RiskMeasure
 
 from .errors import LocalPricingError, UnsupportedError
 from .market import MarketData
-from .pricers import IRSwapPricer, Pricer, View, fx_pair, text
+from .pricers import IRSwapPricer, Pricer, View, fx_pair, text, zero_curve
 
 _BP = 1e-4
 
@@ -91,8 +91,13 @@ def _eq_vega(c: Calculation) -> float:
 def _eq_theta(c: Calculation) -> float:
     if c.date >= c.instrument.expiration_date:
         return 0.0  # the payoff is paid, not lost
-    # c.market does not go past today, so tomorrow is priced with today's market
-    return c._replace(date=c.date + dt.timedelta(days=1)).value() - c.value()
+    # c.market does not go past today, so tomorrow is priced with today's market. Building a curve from the
+    # same par rates a day later would move the zero rates, so keep today's.
+    snapshot = c.market.at(c.date)
+    currency = c.pricer.currency(c.instrument, snapshot)
+    zeros = zero_curve(snapshot, currency, c.date)
+    tomorrow = c._replace(date=c.date + dt.timedelta(days=1))
+    return tomorrow.value(lambda market: market.with_curve(currency, zeros)) - c.value()
 
 
 def _fx_bump(c: Calculation) -> float:

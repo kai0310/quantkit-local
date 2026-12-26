@@ -19,6 +19,7 @@
 
 ### Added
 
+- `ParCurve`: curves built from par swap rates. `IRDeltaParallel` then moves the par rates, not the zero rates. Results with `Curve` do not change.
 - `Fixings` and `MarketData(fixings=...)`: published overnight rates for swaps that have already started.
 - `MarketData(as_of=...)`: refuses to price with a market date before the date of the data.
 - Type information for type checkers.

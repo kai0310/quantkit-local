@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -16,6 +17,8 @@ K = TypeVar("K")
 V = TypeVar("V")
 
 _MAX_MATURITY = 100  # years; QuantLib dates end in 2199
+_SWAP_TENOR = re.compile(r"([1-9]\d*)([wmy])")
+_MONTHS = {"w": 12 * 7 / 365.25, "m": 1, "y": 12}
 
 
 class FrozenDict(dict[K, V]):
@@ -89,6 +92,40 @@ class Curve:
 
 
 @dataclass(frozen=True)
+class ParCurve:
+    """Par rates of overnight index swaps, as decimals, keyed by tenor: ``{"6m": 0.041, "10y": 0.039}``.
+
+    The zero curve is built when something is priced, for the pricing date, so that a new swap of each tenor
+    is worth zero at its rate. For USD, EUR, GBP and JPY.
+    """
+
+    rates: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        if not self.rates:
+            raise ValueError("a curve needs at least one rate")
+        rates: dict[str, float] = {}
+        lengths = set()
+        for key, rate in self.rates.items():
+            tenor = str(key).strip().lower()
+            length = _months(tenor)
+            if length in lengths:
+                raise ValueError(f"two rates have the same tenor as {key!r}")
+            _check_finite(rate=rate)
+            lengths.add(length)
+            rates[tenor] = rate
+        object.__setattr__(self, "rates", FrozenDict(rates))
+
+    @cached_property
+    def quotes(self) -> tuple[tuple[str, float], ...]:
+        """Tenors with their rates, shortest first."""
+        return tuple(sorted(self.rates.items(), key=lambda quote: _months(quote[0])))
+
+    def shifted(self, amount: float) -> ParCurve:
+        return ParCurve({tenor: rate + amount for tenor, rate in self.rates.items()})
+
+
+@dataclass(frozen=True)
 class EquityQuote:
     spot: float
     vol: float
@@ -137,7 +174,7 @@ class MarketData:
 
     equities: Mapping[str, EquityQuote] = field(default_factory=dict)
     fx: Mapping[str, FxQuote] = field(default_factory=dict)
-    curves: Mapping[str, Curve] = field(default_factory=dict)
+    curves: Mapping[str, Curve | ParCurve] = field(default_factory=dict)
     fixings: Mapping[str, Fixings] = field(default_factory=dict)
     as_of: dt.date | None = None
 
@@ -168,7 +205,7 @@ class MarketData:
     def fx_quote(self, pair: str) -> FxQuote:
         return _lookup(self.fx, pair, "FX quote")
 
-    def curve(self, currency: str) -> Curve:
+    def curve(self, currency: str) -> Curve | ParCurve:
         return _lookup(self.curves, currency, "curve")
 
     def fx_rate(self, base: str, quote: str) -> float:
@@ -187,7 +224,7 @@ class MarketData:
     def with_fx(self, pair: str, quote: FxQuote) -> MarketData:
         return replace(self, fx={**self.fx, pair: quote})
 
-    def with_curve(self, currency: str, curve: Curve) -> MarketData:
+    def with_curve(self, currency: str, curve: Curve | ParCurve) -> MarketData:
         return replace(self, curves={**self.curves, currency: curve})
 
 
@@ -257,6 +294,17 @@ def demo_market() -> MarketData:
             "JPY": Curve({1.0: 0.007, 5.0: 0.011, 10.0: 0.015, 30.0: 0.024}),
         },
     )
+
+
+def _months(tenor: str) -> float:
+    match = _SWAP_TENOR.fullmatch(tenor)
+    months = int(match.group(1)) * _MONTHS[match.group(2)] if match else 0
+    if not 0 < months < 12 * _MAX_MATURITY:
+        raise ValueError(
+            f"{tenor!r} is not a swap tenor: use weeks, months or years such as 6m or 10y, "
+            f"less than {_MAX_MATURITY}y"
+        )
+    return months
 
 
 def _check_positive(**values: float) -> None:

@@ -6,7 +6,7 @@ pytest --cov
 ruff check . && ruff format --check . && mypy
 ```
 
-All of these must pass before a change is merged.
+All of these run in CI and must pass.
 
 ## Rules
 

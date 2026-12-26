@@ -14,6 +14,16 @@ The zero rate is continuous but its slope is not, so **the instantaneous forward
 
 Negative rates are allowed. A curve steep enough to give negative forwards is also accepted and is not reported.
 
+### From par swap rates
+
+`ParCurve` holds par rates of overnight index swaps by tenor, in weeks, months or years. The zero rates are solved for one tenor after another, so that a new swap of that tenor, priced exactly as an `IRSwap` is priced here, has the quoted par rate. Each quote gives one zero rate, on the last payment date of its swap. Between and beyond them the rules above apply.
+
+- **The curve is built for the pricing date**, whatever the date of the quotes. If you price today with yesterday's quotes, they are treated as today's.
+- Swap conventions are those in [Swaps](#swaps). Deposits, futures and meeting dates are not supported as inputs.
+- The result can differ from a curve built with QuantLib's own `OISRateHelper`, whose swap dates are not always the same as here around weekends and month ends. Over 1,440 par rates on difficult dates, 352 differed with QuantLib 1.44.1, by up to 1bp, and 14 with 1.40, by up to 0.013bp. Which of them is closer to market practice has not been checked.
+- Before the first maturity the zero rate is flat, so the overnight rate comes from the shortest quote. Include a short one, such as `1w`, if that matters.
+- Quotes that no curve fits, or two that end on the same day, are an error.
+
 ## Options
 
 | | Model | Method |
@@ -46,10 +56,10 @@ Risk is a central difference between two full revaluations, unless noted. The st
 | `EqDelta` | $(V(1.01S) - V(0.99S)) / 2$ | None known |
 | `EqGamma` | $V(1.01S) - 2V(S) + V(0.99S)$ | None known |
 | `EqVega` | $\partial V/\partial\sigma \times 0.0001$ | None known, with one flat vol |
-| `EqTheta` | $V(\text{tomorrow}) - V(\text{today})$, same spot, vol, and rates by time to maturity. Zero from the expiry date on | The docstring does not say what is held constant |
+| `EqTheta` | $V(\text{tomorrow}) - V(\text{today})$, same spot, vol, and zero rates by time to maturity. Zero from the expiry date on | The docstring does not say what is held constant |
 | `FXDelta`, `FXGamma` | First and second derivative by spot | See below |
 | `FXVega` | $\partial V/\partial\sigma \times 0.01$ | gs-quant moves the ATM quotes behind a vol surface. Here there is one flat vol |
-| `IRDeltaParallel` | Half the difference between zero curves 1bp up and 1bp down | **gs-quant moves the market quotes behind the curve, not the zero rates.** The two differ |
+| `IRDeltaParallel` | Half the difference between 1bp up and 1bp down on every rate supplied, with the curve built again | With `ParCurve`, the par swap rates move, as in the docstring. Which instruments Goldman Sachs builds its curves from is not known here. **With `Curve`, the zero rates move, which gives a different number** |
 
 `EqVega` and `FXVega` use a bump proportional to the vol, so they work at any positive vol. Risk of American options also carries the error of the grid.
 

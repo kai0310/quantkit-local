@@ -31,6 +31,7 @@ jobs:
       - run: pytest --cov
       - run: python examples/quickstart.py
       - run: python examples/backtest.py
+      - run: python examples/par_curve.py
 
   lint:
     runs-on: ubuntu-latest
